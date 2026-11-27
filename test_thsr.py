@@ -208,5 +208,45 @@ class THSRRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(book_ticket.await_count, 3)
         self.assertEqual(sleep.await_count, 2)
 
+    async def test_resolves_train_departure_time_once_per_booking(self):
+        booking = THSRBookingRequest.model_validate(
+            {
+                "Id": "A123456789",
+                "Phone": "0912345678",
+                "StartStation": 2,
+                "DestStation": 7,
+                "Date": "2026/07/21",
+                "TrainNo": "693",
+                "HeadCount": 1,
+            }
+        )
+        browser = THSRBookingBrowser()
+        browser.browser = object()
+        page = AsyncMock()
+        page.goto.side_effect = RuntimeError("連線逾時")
+        context = AsyncMock()
+        context.new_page.return_value = page
+
+        with (
+            patch.object(
+                browser,
+                "_resolve_train_departure_time",
+                new=AsyncMock(side_effect=[RuntimeError("檢測碼輸入錯誤"), "830P"]),
+            ) as resolve,
+            patch.object(browser, "_new_context", new=AsyncMock(return_value=context)),
+        ):
+            results = [await browser.book_ticket(booking) for _ in range(3)]
+
+        self.assertEqual(
+            [result["message"] for result in results],
+            [
+                "查詢車次時段失敗: 檢測碼輸入錯誤",
+                "訂位查詢失敗: 連線逾時",
+                "訂位查詢失敗: 連線逾時",
+            ],
+        )
+        self.assertEqual(resolve.await_count, 2)
+        self.assertEqual(booking.departure_time.value, "830P")
+
 if __name__ == "__main__":
     unittest.main()
