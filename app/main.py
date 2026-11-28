@@ -2,28 +2,32 @@ import asyncio
 import os
 import secrets
 import uuid
+from collections.abc import Awaitable, Callable
+from datetime import date, datetime, timedelta, timezone
+from functools import partial
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request, Security
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from contextlib import asynccontextmanager
 
 from .browser_manager import browser_manager
-from .jobs import job_manager, cancellable_sleep
+from .jobs import JobInfo, job_manager, cancellable_sleep
 from .models import (
     BookingRequest,
-    BookingResponse,
     OrderType,
     STATION_CODES,
     THSRBookingRequest,
-    THSRBookingResponse,
     THSR_STATIONS,
 )
 from .browser import tra_browser
 from .thsr_browser import thsr_browser
 
 API_KEY_ENV = "BOOKING_API_KEY"
+TAIPEI_TZ = timezone(timedelta(hours=8))
 bearer_auth = HTTPBearer(auto_error=False)
 api_key_header_auth = APIKeyHeader(name="X-API-Key", auto_error=False)
+# 保留背景訂票 task 的參照，避免執行中被垃圾回收。
+background_tasks: set[asyncio.Task] = set()
 
 
 def _api_key_matches(provided: str | None, expected: str) -> bool:
@@ -98,10 +102,11 @@ app = FastAPI(
 
 ### 使用方式
 使用 `/booking` 提交台鐵訂票資料，或使用 `/thsr/booking` 提交高鐵訂票資料。
+API 會立即回傳工作資訊，訂票在背景進行，可用 `/booking/jobs/{job_id}` 查詢結果。
 
 ### 注意事項
 - 系統使用真實瀏覽器模擬訂票流程
-- 首次訂票可能需要較長時間 (約 10-15 秒)
+- 訂票工作只存在記憶體中，服務重新啟動後會消失
     """,
     version="2.1.0",
     lifespan=lifespan
@@ -120,12 +125,90 @@ def root():
     }
 
 
-@protected_router.post("/booking", response_model=BookingResponse, tags=["訂票"], summary="送出訂票")
+async def _run_booking_job(
+    job_id: str,
+    service: str,
+    cancel_event: asyncio.Event,
+    ride_date: date,
+    book_ticket: Callable[[], Awaitable[dict]],
+) -> None:
+    """在背景每 10 秒重試訂票，直到成功、被取消或乘車日期（台灣時間）已過。"""
+    label = service.upper()
+    async with job_manager.semaphore:
+        retry_count = 0
+        while not cancel_event.is_set():
+            if datetime.now(TAIPEI_TZ).date() > ride_date:
+                print(f"[{label} Job {job_id}] 乘車日期已過，停止訂票")
+                await job_manager.update_job(job_id, status="failed", message="乘車日期已過，停止訂票")
+                return
+
+            retry_count += 1
+            print(f"\n--- [{label} Job {job_id}] 開始第 {retry_count} 次訂票嘗試 ---")
+            await job_manager.update_job(
+                job_id,
+                retry_count=retry_count,
+                message=f"執行第 {retry_count} 次訂票嘗試",
+            )
+
+            try:
+                result = await book_ticket()
+            except Exception as e:
+                result = {"success": False, "message": f"發生未預期錯誤: {e}"}
+
+            if result["success"]:
+                print(f"[{label} Job {job_id}] 訂票成功！(嘗試次數: {retry_count})")
+                await job_manager.update_job(
+                    job_id,
+                    status="completed",
+                    message=result["message"],
+                    booking_result=result,
+                )
+                return
+
+            print(f"[{label} Job {job_id}] 訂票失敗 (第 {retry_count} 次): {result['message']}")
+            await job_manager.update_job(
+                job_id,
+                message=f"第 {retry_count} 次失敗: {result['message']}",
+            )
+
+            if not await cancellable_sleep(10.0, cancel_event):
+                break
+
+    await job_manager.update_job(job_id, status="cancelled", message="工作已取消")
+
+
+async def _start_booking_job(
+    request: Request,
+    service: str,
+    ride_date: date,
+    book_ticket: Callable[[], Awaitable[dict]],
+) -> JobInfo:
+    """登錄訂票工作並交給背景執行，立即回傳工作資訊。"""
+    job_id = _extract_job_id(request)
+    cancel_event = await job_manager.register_job(job_id, service=service)
+    if cancel_event is None:
+        raise HTTPException(status_code=409, detail=f"訂票工作 {job_id} 仍在執行中")
+
+    task = asyncio.create_task(
+        _run_booking_job(job_id, service, cancel_event, ride_date, book_ticket)
+    )
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    return await job_manager.get_job(job_id)
+
+
+@protected_router.post(
+    "/booking",
+    response_model=JobInfo,
+    status_code=202,
+    tags=["訂票"],
+    summary="送出訂票",
+)
 async def create_booking(booking: BookingRequest, request: Request):
     """
-    送出訂票請求至台鐵官方系統 (使用瀏覽器自動化)
-    
-    **注意：** 系統會自動重試直到訂票成功為止，每次失敗間隔 10 秒。
+    建立台鐵訂票工作並立即回傳工作資訊 (使用瀏覽器自動化)
+
+    **注意：** 訂票在背景每 10 秒重試一次，直到成功、取消或乘車日期已過，結果請以 `/booking/jobs/{job_id}` 查詢。
     """
     # 驗證車站
     if booking.start_station not in STATION_CODES:
@@ -136,92 +219,24 @@ async def create_booking(booking: BookingRequest, request: Request):
     # 驗證依車次訂票必須有車次
     if booking.order_type == OrderType.BY_TRAIN and not booking.train_no:
         raise HTTPException(status_code=400, detail="依車次訂票時必須提供 train_no")
-    
-    job_id = _extract_job_id(request)
-    cancel_event = await job_manager.register_job(job_id, service="tra")
 
-    if await request.is_disconnected():
-        await job_manager.update_job(job_id, status="cancelled", message="用戶端已中斷連線")
-        raise HTTPException(status_code=499, detail="用戶端已中斷連線")
-
-    # 格式化日期
-    ride_date_str = booking.ride_date.strftime("%Y/%m/%d")
-    
-    async with job_manager.semaphore:
-        if cancel_event.is_set() or await request.is_disconnected():
-            await job_manager.update_job(job_id, status="cancelled", message="工作已取消或用戶端斷線")
-            raise HTTPException(status_code=499, detail="訂票工作已取消或用戶端已中斷連線")
-
-        retry_count = 0
-        while not cancel_event.is_set():
-            if await request.is_disconnected():
-                cancel_event.set()
-                break
-
-            retry_count += 1
-            print(f"\n--- [TRA Job {job_id}] 開始第 {retry_count} 次訂票嘗試 ---")
-            await job_manager.update_job(
-                job_id,
-                status="running",
-                retry_count=retry_count,
-                message=f"執行第 {retry_count} 次訂票嘗試",
-            )
-
-            try:
-                result = await tra_browser.book_ticket(
-                    pid=booking.pid,
-                    start_station=booking.start_station,
-                    end_station=booking.end_station,
-                    ride_date=ride_date_str,
-                    order_type=booking.order_type,
-                    train_no=booking.train_no,
-                    start_time=booking.start_time,
-                    end_time=booking.end_time,
-                    qty=booking.qty,
-                )
-
-                if result["success"]:
-                    print(f"[TRA Job {job_id}] 訂票成功！ (嘗試次數: {retry_count})")
-                    await job_manager.update_job(
-                        job_id,
-                        status="completed",
-                        retry_count=retry_count,
-                        message=result["message"],
-                        booking_code=result.get("booking_code"),
-                    )
-                    return BookingResponse(
-                        success=True,
-                        message=result["message"],
-                        booking_code=result.get("booking_code"),
-                        train_no=result.get("train_no"),
-                        train_type=result.get("train_type"),
-                        seat_info=result.get("seat_info"),
-                        price=result.get("price"),
-                        html_response=None,
-                        job_id=job_id,
-                    )
-
-                print(f"[TRA Job {job_id}] 訂票失敗: {result['message']}")
-                await job_manager.update_job(
-                    job_id,
-                    retry_count=retry_count,
-                    message=f"第 {retry_count} 次失敗: {result['message']}",
-                )
-            except Exception as e:
-                print(f"[TRA Job {job_id}] 發生未預期錯誤: {e}")
-                await job_manager.update_job(
-                    job_id,
-                    retry_count=retry_count,
-                    message=f"第 {retry_count} 次異常: {str(e)}",
-                )
-
-            print(f"[TRA Job {job_id}] 等待 10 秒後重試 (可中斷)...")
-            should_continue = await cancellable_sleep(10.0, cancel_event, request)
-            if not should_continue:
-                break
-
-        await job_manager.update_job(job_id, status="cancelled", message="工作已取消或用戶端斷線")
-        raise HTTPException(status_code=499, detail="訂票工作已取消或用戶端已中斷連線")
+    return await _start_booking_job(
+        request,
+        service="tra",
+        ride_date=booking.ride_date,
+        book_ticket=partial(
+            tra_browser.book_ticket,
+            pid=booking.pid,
+            start_station=booking.start_station,
+            end_station=booking.end_station,
+            ride_date=booking.ride_date.strftime("%Y/%m/%d"),
+            order_type=booking.order_type,
+            train_no=booking.train_no,
+            start_time=booking.start_time,
+            end_time=booking.end_time,
+            qty=booking.qty,
+        ),
+    )
 
 
 @protected_router.get("/stations", tags=["車站"])
@@ -232,67 +247,19 @@ def get_stations():
 
 @protected_router.post(
     "/thsr/booking",
-    response_model=THSRBookingResponse,
+    response_model=JobInfo,
+    status_code=202,
     tags=["高鐵訂票"],
     summary="送出高鐵訂票",
 )
 async def create_thsr_booking(booking: THSRBookingRequest, request: Request):
-    """持續重試單程成人票訂位，直到成功或呼叫端中斷連線。"""
-    job_id = _extract_job_id(request)
-    cancel_event = await job_manager.register_job(job_id, service="thsr")
-
-    if await request.is_disconnected():
-        await job_manager.update_job(job_id, status="cancelled", message="用戶端已中斷連線")
-        raise HTTPException(status_code=499, detail="用戶端已中斷連線")
-
-    async with job_manager.semaphore:
-        if cancel_event.is_set() or await request.is_disconnected():
-            await job_manager.update_job(job_id, status="cancelled", message="工作已取消或用戶端斷線")
-            raise HTTPException(status_code=499, detail="訂票工作已取消或用戶端已中斷連線")
-
-        retry_count = 0
-        while not cancel_event.is_set():
-            if await request.is_disconnected():
-                cancel_event.set()
-                break
-
-            retry_count += 1
-            print(f"\n--- [THSR Job {job_id}] 開始第 {retry_count} 次訂票嘗試 ---")
-            await job_manager.update_job(
-                job_id,
-                status="running",
-                retry_count=retry_count,
-                message=f"執行第 {retry_count} 次訂票嘗試",
-            )
-
-            result = await thsr_browser.book_ticket(booking)
-            if result["success"]:
-                print(f"[THSR Job {job_id}] 高鐵訂票成功！(嘗試次數: {retry_count})")
-                await job_manager.update_job(
-                    job_id,
-                    status="completed",
-                    retry_count=retry_count,
-                    message=result["message"],
-                    booking_code=result.get("booking_code"),
-                )
-                return THSRBookingResponse(
-                    job_id=job_id,
-                    **result,
-                )
-
-            print(f"[THSR Job {job_id}] 高鐵訂票失敗 (第 {retry_count} 次): {result['message']}")
-            await job_manager.update_job(
-                job_id,
-                retry_count=retry_count,
-                message=f"第 {retry_count} 次失敗: {result['message']}",
-            )
-
-            should_continue = await cancellable_sleep(10.0, cancel_event, request)
-            if not should_continue:
-                break
-
-        await job_manager.update_job(job_id, status="cancelled", message="工作已取消或用戶端斷線")
-        raise HTTPException(status_code=499, detail="訂票工作已取消或用戶端已中斷連線")
+    """建立高鐵單程訂位工作並立即回傳工作資訊，訂位在背景重試直到成功、取消或乘車日期已過。"""
+    return await _start_booking_job(
+        request,
+        service="thsr",
+        ride_date=booking.ride_date,
+        book_ticket=partial(thsr_browser.book_ticket, booking),
+    )
 
 
 @protected_router.get("/booking/jobs", tags=["工作管理"], summary="查詢訂票工作清單")

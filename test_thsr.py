@@ -1,12 +1,12 @@
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import AsyncMock, patch
 
 from pydantic import ValidationError
 
+from app.jobs import job_manager
 from app.models import THSRBookingRequest
-from app.main import app, create_thsr_booking
-from app.thsr_browser import thsr_browser
+from app.main import app, _run_booking_job
 from app.thsr_browser import THSRBookingBrowser
 
 
@@ -169,20 +169,6 @@ class THSRApiTests(unittest.TestCase):
 
 class THSRRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_retries_until_booking_succeeds(self):
-        booking = THSRBookingRequest.model_validate(
-            {
-                "Id": "A123456789",
-                "Phone": "0912345678",
-                "StartStation": 2,
-                "DestStation": 7,
-                "Date": "2026/07/21",
-                "TrainNo": "693",
-                "HeadCount": 2,
-            }
-        )
-        request = AsyncMock()
-        request.headers = {}
-        request.is_disconnected.return_value = False
         failure = THSRBookingBrowser._failure("驗證碼錯誤")
         success = {
             "success": True,
@@ -192,19 +178,25 @@ class THSRRetryTests(unittest.IsolatedAsyncioTestCase):
             "seat_info": None,
             "price": 1400,
         }
+        book_ticket = AsyncMock(side_effect=[failure, failure, success])
+        job_id = "test_thsr_retry"
+        cancel_event = await job_manager.register_job(job_id, service="thsr")
 
-        with (
-            patch.object(
-                thsr_browser,
-                "book_ticket",
-                new=AsyncMock(side_effect=[failure, failure, success]),
-            ) as book_ticket,
-            patch("app.main.cancellable_sleep", new=AsyncMock(return_value=True)) as sleep,
-        ):
-            response = await create_thsr_booking(booking, request)
+        with patch("app.main.cancellable_sleep", new=AsyncMock(return_value=True)) as sleep:
+            await _run_booking_job(
+                job_id,
+                "thsr",
+                cancel_event,
+                date.today() + timedelta(days=7),
+                book_ticket,
+            )
 
-        self.assertTrue(response.success)
-        self.assertEqual(response.train_no, "693")
+        job = await job_manager.get_job(job_id)
+        self.assertEqual(job.status, "completed")
+        self.assertEqual(job.retry_count, 3)
+        self.assertEqual(job.booking_code, "AB123456")
+        self.assertEqual(job.train_no, "693")
+        self.assertEqual(job.price, 1400)
         self.assertEqual(book_ticket.await_count, 3)
         self.assertEqual(sleep.await_count, 2)
 

@@ -10,7 +10,7 @@
 - 台鐵依車次或時段訂票
 - 台灣高鐵依車次或時段訂票
 - 自動處理訂票流程與圖形驗證碼
-- 訂票失敗後每 10 秒持續重試
+- 送出訂票後立即回傳工作資訊，訂票在背景每 10 秒重試，直到成功、取消或乘車日期已過
 - 以 API key 保護訂票與工作管理端點
 - OpenAPI 文件與健康檢查端點
 - 相容高鐵舊版 PascalCase 與新版 snake_case 請求欄位
@@ -179,18 +179,35 @@ curl -X POST http://localhost:8000/thsr/booking \
 
 若提供 `PassengerIds` 以使用早鳥票流程，其數量必須與 `HeadCount` 相同；未提供時使用原價全票流程。`HeadCount` 可設定為 1 至 10。
 
-成功回應範例：
+### 查詢與取消訂票工作
+
+台鐵與高鐵訂票端點會立即回傳 `202 Accepted` 與工作資訊，訂票在背景每 10 秒重試一次，直到訂位成功、工作被取消或乘車日期（台灣時間）已過。送出後即可關閉連線。
 
 ```json
 {
-  "success": true,
-  "message": "高鐵訂位成功",
-  "booking_code": "AB123456",
-  "train_no": "821",
-  "seat_info": "3車 12E",
-  "price": 1490
+  "job_id": "3f9c2a7b1d4e",
+  "service": "thsr",
+  "status": "running",
+  "retry_count": 0,
+  "message": "工作已建立，排隊等待進入瀏覽器",
+  "booking_code": null,
+  "train_no": null,
+  "seat_info": null,
+  "price": null,
+  "created_at": "2026-08-01T00:00:00+00:00",
+  "updated_at": "2026-08-01T00:00:00+00:00"
 }
 ```
+
+可用 `X-Job-ID` Header 自訂工作 ID，同一 ID 的工作仍在執行時再次送出會回傳 `409`。
+
+| 端點 | 用途 |
+| --- | --- |
+| `GET /booking/jobs/{job_id}` | 查詢工作狀態與訂位結果 |
+| `GET /booking/jobs` | 列出最近的工作 |
+| `POST /booking/jobs/{job_id}/cancel` 或 `DELETE /booking/jobs/{job_id}` | 取消工作 |
+
+`status` 可能為 `running`（排隊或重試中）、`completed`（訂位成功，結果寫入 `booking_code`、`train_no`、`seat_info`、`price`）、`cancelled` 或 `failed`（乘車日期已過）。
 
 ## 測試
 
@@ -204,7 +221,8 @@ python test_ocr.py
 ## 注意事項
 
 - 台鐵與高鐵官方網站改版後，Playwright selector 或訂票流程可能需要同步調整。
-- 訂票呼叫可能耗時較久；目前失敗時會每 10 秒持續重試，不設最大次數。呼叫端與反向代理的 timeout 應配合調整。
+- 訂票工作只存在記憶體中，服務重新啟動或重新部署後，執行中的工作與結果都會消失，需要重新送出。
+- 訂位成功不會主動通知，請以工作查詢端點確認結果。
 - OCR 無法保證每次辨識成功，短時間大量請求也可能觸發官方網站的限制。
 - API key 只提供單一共享密鑰驗證；公開部署仍應使用 HTTPS，並視需求加上來源限制或反向代理限流。
 - 訂位成功不代表已付款或完成取票，請依官方流程在期限內完成後續作業。

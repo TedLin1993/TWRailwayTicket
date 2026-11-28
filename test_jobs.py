@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import unittest
+from datetime import date, timedelta
 from unittest.mock import AsyncMock, patch
 
 from app.jobs import JobManager, cancellable_sleep, job_manager
@@ -9,15 +10,12 @@ from app.main import (
     API_KEY_ENV,
     app,
     _api_key_matches,
-    create_booking,
-    create_thsr_booking,
+    _run_booking_job,
+    background_tasks,
     health_check,
-    list_booking_jobs,
     get_booking_job,
     cancel_booking_job,
 )
-from app.models import BookingRequest, OrderType, THSRBookingRequest
-from app.browser import tra_browser
 from app.thsr_browser import thsr_browser
 from fastapi import HTTPException
 
@@ -100,35 +98,42 @@ class ApiKeyTests(unittest.IsolatedAsyncioTestCase):
                 200,
             )
 
-    async def test_client_disconnect_cancels_authenticated_booking(self):
+    async def test_booking_returns_job_and_keeps_running_after_disconnect(self):
         body = json.dumps({
             "Id": "A123456789",
             "Phone": "0912345678",
             "StartStation": 2,
             "DestStation": 7,
-            "Date": "2026/08/20",
+            "Date": (date.today() + timedelta(days=7)).isoformat(),
             "TrainNo": "693",
             "HeadCount": 1,
         }).encode()
+        job_id = "test_background_booking"
         headers = [
             (b"x-api-key", b"correct-key"),
             (b"content-type", b"application/json"),
-            (b"x-job-id", b"test_authenticated_disconnect"),
+            (b"x-job-id", job_id.encode()),
         ]
-        failed_result = {"success": False, "message": "目前無座位"}
+        book_ticket = AsyncMock(return_value={"success": False, "message": "目前無座位"})
 
         with (
             patch.dict(os.environ, {API_KEY_ENV: "correct-key"}, clear=True),
-            patch.object(thsr_browser, "book_ticket", AsyncMock(return_value=failed_result)),
+            patch.object(thsr_browser, "book_ticket", book_ticket),
         ):
-            status = await asyncio.wait_for(
-                asgi_request("/thsr/booking", headers, method="POST", body=body),
-                timeout=3,
-            )
+            # asgi_request 送出 body 後即回報用戶端斷線，工作仍應在背景繼續重試。
+            status = await asgi_request("/thsr/booking", headers, method="POST", body=body)
+            self.assertEqual(status, 202)
+            await asyncio.sleep(0.1)
+            self.assertEqual(book_ticket.await_count, 1)
+            self.assertEqual((await job_manager.get_job(job_id)).status, "running")
 
-        self.assertEqual(status, 499)
-        job = await job_manager.get_job("test_authenticated_disconnect")
-        self.assertEqual(job.status, "cancelled")
+            duplicate_status = await asgi_request("/thsr/booking", headers, method="POST", body=body)
+            self.assertEqual(duplicate_status, 409)
+
+            await cancel_booking_job(job_id)
+            await asyncio.wait_for(asyncio.gather(*background_tasks), timeout=3)
+
+        self.assertEqual((await job_manager.get_job(job_id)).status, "cancelled")
 
     def test_api_key_compare_handles_unicode(self):
         self.assertTrue(_api_key_matches("密鑰", "密鑰"))
@@ -192,15 +197,6 @@ class CancellableSleepTests(unittest.IsolatedAsyncioTestCase):
         result = await cancellable_sleep(5.0, cancel_event, step=0.01)
         self.assertFalse(result)
 
-    async def test_sleep_aborts_on_client_disconnect(self):
-        cancel_event = asyncio.Event()
-        request = AsyncMock()
-        request.is_disconnected.return_value = True
-
-        result = await cancellable_sleep(5.0, cancel_event, request=request, step=0.01)
-        self.assertFalse(result)
-        self.assertTrue(cancel_event.is_set())
-
 
 class JobEndpointsTests(unittest.IsolatedAsyncioTestCase):
     async def test_health_check_endpoint(self):
@@ -219,43 +215,22 @@ class JobEndpointsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cm.exception.status_code, 404)
 
 
-class CancellationFlowTests(unittest.IsolatedAsyncioTestCase):
-    async def test_tra_booking_immediate_disconnect(self):
-        booking = BookingRequest.model_validate({
-            "pid": "A123456789",
-            "start_station": "臺北",
-            "end_station": "高雄",
-            "ride_date": "2026-08-20",
-            "order_type": OrderType.BY_TIME,
-            "start_time": "08:00",
-            "end_time": "10:00",
-            "qty": 1,
-        })
-        request = AsyncMock()
-        request.headers = {"X-Job-ID": "test_tra_disconn"}
-        request.is_disconnected.return_value = True
+class BackgroundBookingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stops_when_ride_date_has_passed(self):
+        job_id = "test_past_ride_date"
+        cancel_event = await job_manager.register_job(job_id, service="tra")
+        book_ticket = AsyncMock()
 
-        with self.assertRaises(HTTPException) as cm:
-            await create_booking(booking, request)
-        self.assertEqual(cm.exception.status_code, 499)
+        await _run_booking_job(
+            job_id,
+            "tra",
+            cancel_event,
+            date.today() - timedelta(days=2),
+            book_ticket,
+        )
 
-    async def test_thsr_booking_immediate_disconnect(self):
-        booking = THSRBookingRequest.model_validate({
-            "id": "A123456789",
-            "phone": "0912345678",
-            "start_station": 2,
-            "dest_station": 7,
-            "ride_date": "2026-08-20",
-            "train_no": "693",
-            "head_count": 1,
-        })
-        request = AsyncMock()
-        request.headers = {"X-Job-ID": "test_thsr_disconn"}
-        request.is_disconnected.return_value = True
-
-        with self.assertRaises(HTTPException) as cm:
-            await create_thsr_booking(booking, request)
-        self.assertEqual(cm.exception.status_code, 499)
+        self.assertEqual((await job_manager.get_job(job_id)).status, "failed")
+        book_ticket.assert_not_awaited()
 
 
 if __name__ == "__main__":

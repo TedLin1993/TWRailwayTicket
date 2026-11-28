@@ -145,19 +145,6 @@ class BookingRequest(BaseModel):
     }
 
 
-class BookingResponse(BaseModel):
-    """訂票結果"""
-    success: bool
-    message: str
-    booking_code: Optional[str] = None
-    train_no: Optional[str] = None
-    train_type: Optional[str] = None
-    seat_info: Optional[str] = None
-    price: Optional[int] = None
-    html_response: Optional[str] = None
-    job_id: Optional[str] = None
-
-
 class THSRDepartureTime(str, Enum):
     """高鐵訂位網站使用的半小時時段代碼。"""
 
@@ -306,15 +293,3 @@ class THSRBookingRequest(BaseModel):
         if self.passenger_ids and len(self.passenger_ids) != self.head_count:
             raise ValueError("PassengerIds 數量必須與 HeadCount 相同")
         return self
-
-
-class THSRBookingResponse(BaseModel):
-    """高鐵訂票結果。"""
-
-    success: bool
-    message: str
-    booking_code: Optional[str] = None
-    train_no: Optional[str] = None
-    seat_info: Optional[str] = None
-    price: Optional[int] = None
-    job_id: Optional[str] = None
