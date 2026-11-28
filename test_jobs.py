@@ -1,9 +1,10 @@
 import asyncio
+import json
 import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from app.jobs import JobManager, cancellable_sleep
+from app.jobs import JobManager, cancellable_sleep, job_manager
 from app.main import (
     API_KEY_ENV,
     app,
@@ -21,8 +22,13 @@ from app.thsr_browser import thsr_browser
 from fastapi import HTTPException
 
 
-async def asgi_get(path: str, headers: list[tuple[bytes, bytes]] | None = None):
-    """不額外依賴 HTTP client 的最小 ASGI GET 測試工具。"""
+async def asgi_request(
+    path: str,
+    headers: list[tuple[bytes, bytes]] | None = None,
+    method: str = "GET",
+    body: bytes = b"",
+):
+    """不額外依賴 HTTP client 的最小 ASGI 測試工具；送出 body 後即模擬用戶端斷線。"""
     messages = []
     request_sent = False
 
@@ -30,7 +36,7 @@ async def asgi_get(path: str, headers: list[tuple[bytes, bytes]] | None = None):
         nonlocal request_sent
         if not request_sent:
             request_sent = True
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.request", "body": body, "more_body": False}
         return {"type": "http.disconnect"}
 
     async def send(message):
@@ -40,7 +46,7 @@ async def asgi_get(path: str, headers: list[tuple[bytes, bytes]] | None = None):
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
-        "method": "GET",
+        "method": method,
         "scheme": "http",
         "path": path,
         "raw_path": path.encode(),
@@ -57,33 +63,72 @@ async def asgi_get(path: str, headers: list[tuple[bytes, bytes]] | None = None):
 class ApiKeyTests(unittest.IsolatedAsyncioTestCase):
     async def test_health_is_public(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(await asgi_get("/health"), 200)
+            self.assertEqual(await asgi_request("/health"), 200)
+
+    async def test_docs_are_public_and_declare_api_key_auth(self):
+        with patch.dict(os.environ, {API_KEY_ENV: "correct-key"}, clear=True):
+            self.assertEqual(await asgi_request("/docs"), 200)
+            self.assertEqual(await asgi_request("/openapi.json"), 200)
+
+        security_schemes = app.openapi()["components"]["securitySchemes"]
+        self.assertEqual(security_schemes["HTTPBearer"]["scheme"], "bearer")
+        self.assertEqual(security_schemes["APIKeyHeader"]["name"], "X-API-Key")
 
     async def test_missing_server_api_key_returns_503(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(await asgi_get("/docs"), 503)
+            self.assertEqual(await asgi_request("/stations"), 503)
 
     async def test_missing_or_wrong_api_key_returns_401(self):
         with patch.dict(os.environ, {API_KEY_ENV: "correct-key"}, clear=True):
-            self.assertEqual(await asgi_get("/openapi.json"), 401)
+            self.assertEqual(await asgi_request("/stations"), 401)
             self.assertEqual(
-                await asgi_get("/openapi.json", [(b"x-api-key", b"wrong-key")]),
+                await asgi_request("/stations", [(b"x-api-key", b"wrong-key")]),
                 401,
             )
 
     async def test_accepts_x_api_key_and_bearer_token(self):
         with patch.dict(os.environ, {API_KEY_ENV: "correct-key"}, clear=True):
             self.assertEqual(
-                await asgi_get("/openapi.json", [(b"x-api-key", b"correct-key")]),
+                await asgi_request("/stations", [(b"x-api-key", b"correct-key")]),
                 200,
             )
             self.assertEqual(
-                await asgi_get(
-                    "/openapi.json",
+                await asgi_request(
+                    "/stations",
                     [(b"authorization", b"Bearer correct-key")],
                 ),
                 200,
             )
+
+    async def test_client_disconnect_cancels_authenticated_booking(self):
+        body = json.dumps({
+            "Id": "A123456789",
+            "Phone": "0912345678",
+            "StartStation": 2,
+            "DestStation": 7,
+            "Date": "2026/08/20",
+            "TrainNo": "693",
+            "HeadCount": 1,
+        }).encode()
+        headers = [
+            (b"x-api-key", b"correct-key"),
+            (b"content-type", b"application/json"),
+            (b"x-job-id", b"test_authenticated_disconnect"),
+        ]
+        failed_result = {"success": False, "message": "目前無座位"}
+
+        with (
+            patch.dict(os.environ, {API_KEY_ENV: "correct-key"}, clear=True),
+            patch.object(thsr_browser, "book_ticket", AsyncMock(return_value=failed_result)),
+        ):
+            status = await asyncio.wait_for(
+                asgi_request("/thsr/booking", headers, method="POST", body=body),
+                timeout=3,
+            )
+
+        self.assertEqual(status, 499)
+        job = await job_manager.get_job("test_authenticated_disconnect")
+        self.assertEqual(job.status, "cancelled")
 
     def test_api_key_compare_handles_unicode(self):
         self.assertTrue(_api_key_matches("密鑰", "密鑰"))

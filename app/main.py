@@ -3,9 +3,9 @@ import os
 import secrets
 import uuid
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Security
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from contextlib import asynccontextmanager
-from starlette.responses import JSONResponse
 
 from .browser_manager import browser_manager
 from .jobs import job_manager, cancellable_sleep
@@ -22,18 +22,8 @@ from .browser import tra_browser
 from .thsr_browser import thsr_browser
 
 API_KEY_ENV = "BOOKING_API_KEY"
-PUBLIC_PATHS = {"/health"}
-
-
-def _extract_api_key(request: Request) -> str | None:
-    """從 Bearer token 或 X-API-Key Header 取得 API key。"""
-    authorization = request.headers.get("Authorization", "")
-    scheme, separator, token = authorization.partition(" ")
-    if separator and scheme.lower() == "bearer" and token.strip():
-        return token.strip()
-
-    api_key = request.headers.get("X-API-Key")
-    return api_key.strip() if api_key and api_key.strip() else None
+bearer_auth = HTTPBearer(auto_error=False)
+api_key_header_auth = APIKeyHeader(name="X-API-Key", auto_error=False)
 
 
 def _api_key_matches(provided: str | None, expected: str) -> bool:
@@ -44,6 +34,28 @@ def _api_key_matches(provided: str | None, expected: str) -> bool:
         provided.encode("utf-8"),
         expected.encode("utf-8"),
     )
+
+
+async def require_api_key(
+    bearer: HTTPAuthorizationCredentials | None = Security(bearer_auth),
+    api_key_header: str | None = Security(api_key_header_auth),
+) -> None:
+    """驗證 Bearer token 或 X-API-Key Header；兩者都有時以 Bearer token 為準。"""
+    expected = os.getenv(API_KEY_ENV, "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail=f"伺服器尚未設定 {API_KEY_ENV}")
+
+    provided = bearer.credentials if bearer else (api_key_header or "").strip()
+    if not _api_key_matches(provided, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="API key 無效或未提供",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+# 除健康檢查與 API 文件外，所有端點都掛在此 router 並要求 API key。
+protected_router = APIRouter(dependencies=[Security(require_api_key)])
 
 
 def _extract_job_id(request: Request) -> str:
@@ -96,30 +108,7 @@ app = FastAPI(
 )
 
 
-@app.middleware("http")
-async def require_api_key(request: Request, call_next):
-    """除健康檢查外，所有 HTTP 端點都必須提供有效 API key。"""
-    if request.url.path in PUBLIC_PATHS:
-        return await call_next(request)
-
-    expected = os.getenv(API_KEY_ENV, "").strip()
-    if not expected:
-        return JSONResponse(
-            status_code=503,
-            content={"detail": f"伺服器尚未設定 {API_KEY_ENV}"},
-        )
-
-    if not _api_key_matches(_extract_api_key(request), expected):
-        return JSONResponse(
-            status_code=401,
-            content={"detail": "API key 無效或未提供"},
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    return await call_next(request)
-
-
-@app.get("/", tags=["首頁"])
+@protected_router.get("/", tags=["首頁"])
 def root():
     """API 首頁"""
     return {
@@ -131,7 +120,7 @@ def root():
     }
 
 
-@app.post("/booking", response_model=BookingResponse, tags=["訂票"], summary="送出訂票")
+@protected_router.post("/booking", response_model=BookingResponse, tags=["訂票"], summary="送出訂票")
 async def create_booking(booking: BookingRequest, request: Request):
     """
     送出訂票請求至台鐵官方系統 (使用瀏覽器自動化)
@@ -235,13 +224,13 @@ async def create_booking(booking: BookingRequest, request: Request):
         raise HTTPException(status_code=499, detail="訂票工作已取消或用戶端已中斷連線")
 
 
-@app.get("/stations", tags=["車站"])
+@protected_router.get("/stations", tags=["車站"])
 def get_stations():
     """取得所有車站代碼"""
     return STATION_CODES
 
 
-@app.post(
+@protected_router.post(
     "/thsr/booking",
     response_model=THSRBookingResponse,
     tags=["高鐵訂票"],
@@ -306,12 +295,12 @@ async def create_thsr_booking(booking: THSRBookingRequest, request: Request):
         raise HTTPException(status_code=499, detail="訂票工作已取消或用戶端已中斷連線")
 
 
-@app.get("/booking/jobs", tags=["工作管理"], summary="查詢訂票工作清單")
+@protected_router.get("/booking/jobs", tags=["工作管理"], summary="查詢訂票工作清單")
 async def list_booking_jobs(limit: int = 50):
     return await job_manager.list_jobs(limit=limit)
 
 
-@app.get("/booking/jobs/{job_id}", tags=["工作管理"], summary="查詢單一訂票工作狀態")
+@protected_router.get("/booking/jobs/{job_id}", tags=["工作管理"], summary="查詢單一訂票工作狀態")
 async def get_booking_job(job_id: str):
     job = await job_manager.get_job(job_id)
     if not job:
@@ -319,8 +308,8 @@ async def get_booking_job(job_id: str):
     return job
 
 
-@app.post("/booking/jobs/{job_id}/cancel", tags=["工作管理"], summary="取消訂票工作")
-@app.delete("/booking/jobs/{job_id}", tags=["工作管理"], summary="取消訂票工作")
+@protected_router.post("/booking/jobs/{job_id}/cancel", tags=["工作管理"], summary="取消訂票工作")
+@protected_router.delete("/booking/jobs/{job_id}", tags=["工作管理"], summary="取消訂票工作")
 async def cancel_booking_job(job_id: str):
     cancelled = await job_manager.cancel_job(job_id)
     if not cancelled:
@@ -329,6 +318,9 @@ async def cancel_booking_job(job_id: str):
             raise HTTPException(status_code=404, detail=f"找不到訂票工作: {job_id}")
         return {"success": False, "job_id": job_id, "message": f"工作目前狀態為 {job.status}，無法取消"}
     return {"success": True, "job_id": job_id, "message": f"工作 {job_id} 已成功發送取消請求"}
+
+
+app.include_router(protected_router)
 
 
 @app.get("/health", tags=["健康檢查"])

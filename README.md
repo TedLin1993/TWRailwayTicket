@@ -11,7 +11,7 @@
 - 台灣高鐵依車次或時段訂票
 - 自動處理訂票流程與圖形驗證碼
 - 訂票失敗後每 10 秒持續重試
-- 以 API key 保護訂票、工作管理與 API 文件
+- 以 API key 保護訂票與工作管理端點
 - OpenAPI 文件與健康檢查端點
 - 相容高鐵舊版 PascalCase 與新版 snake_case 請求欄位
 
@@ -52,7 +52,7 @@ BOOKING_API_KEY='請替換為長隨機字串' \
 - ReDoc：<http://localhost:8000/redoc>
 - 健康檢查：<http://localhost:8000/health>
 
-除 `/health` 外，所有端點（包含 `/docs`、`/redoc` 與 `/openapi.json`）都必須提供下列其中一種 Header：
+除 `/health` 與 API 文件（`/docs`、`/redoc`、`/openapi.json`）外，所有端點都必須提供下列其中一種 Header；在 Swagger UI 可按「Authorize」填入 key 後直接測試：
 
 ```text
 Authorization: Bearer <BOOKING_API_KEY>
